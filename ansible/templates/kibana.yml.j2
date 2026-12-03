@@ -1,0 +1,9 @@
+server.host: "0.0.0.0"
+server.name: "diploma-kibana"
+elasticsearch.hosts: ["https://{{ elasticsearch_ip }}:9200"]
+elasticsearch.username: "kibana_system"
+elasticsearch.password: "{{ secrets.kibana_system_password }}"
+elasticsearch.ssl.certificateAuthorities: ["/usr/share/kibana/config/diploma-ca.crt"]
+xpack.security.encryptionKey: "{{ secrets.kibana_encryption_key }}"
+xpack.encryptedSavedObjects.encryptionKey: "{{ secrets.kibana_saved_objects_key }}"
+xpack.reporting.encryptionKey: "{{ secrets.kibana_reporting_key }}"

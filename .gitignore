@@ -1,0 +1,14 @@
+terraform/.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+*.tfvars
+!*.tfvars.example
+inventory.yml
+secrets.yml
+*.pem
+*.key
+*.crt
+*.retry
+__pycache__/
+evidence/private/

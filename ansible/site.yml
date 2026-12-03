@@ -1,0 +1,553 @@
+---
+- name: Prepare Ubuntu hosts
+  hosts: all
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Wait for SSH
+      ansible.builtin.wait_for_connection:
+        timeout: 300
+    - name: Wait for cloud-init
+      ansible.builtin.command: cloud-init status --wait
+      changed_when: false
+      register: cloudinit
+      failed_when: cloudinit.rc not in [0, 2]
+    - name: Install base packages
+      ansible.builtin.apt:
+        name: [ca-certificates, curl, python3, openssl]
+        update_cache: true
+        cache_valid_time: 3600
+        lock_timeout: 300
+        state: present
+    - name: Gather host facts
+      ansible.builtin.setup:
+
+- name: Install Docker on container hosts
+  hosts: web:elasticsearch:kibana:grafana
+  become: true
+  tasks:
+    - name: Install Docker Engine from Ubuntu repository
+      ansible.builtin.apt:
+        name: [docker.io, python3-requests]
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+        lock_timeout: 300
+    - name: Start Docker
+      ansible.builtin.service:
+        name: docker
+        state: started
+        enabled: true
+
+- name: Configure identical web servers
+  hosts: web
+  become: true
+  tasks:
+    - name: Install nginx and Node Exporter
+      ansible.builtin.apt:
+        name: [nginx, prometheus-node-exporter]
+        state: present
+        lock_timeout: 300
+    - name: Create static site directory
+      ansible.builtin.file:
+        path: /var/www/diploma
+        state: directory
+        mode: "0755"
+    - name: Copy identical static files
+      ansible.builtin.copy:
+        src: files/site/
+        dest: /var/www/diploma/
+        mode: "0644"
+        directory_mode: "0755"
+    - name: Configure nginx default site
+      ansible.builtin.template:
+        src: templates/nginx-site.conf.j2
+        dest: /etc/nginx/sites-available/default
+        mode: "0644"
+      notify: Reload nginx
+    - name: Validate nginx configuration
+      ansible.builtin.command: nginx -t
+      changed_when: false
+    - name: Enable nginx
+      ansible.builtin.service:
+        name: nginx
+        state: started
+        enabled: true
+    - name: Configure Node Exporter textfile collector
+      ansible.builtin.copy:
+        content: 'ARGS="--collector.textfile.directory=/var/lib/prometheus/node-exporter"'
+        dest: /etc/default/prometheus-node-exporter
+        mode: "0644"
+      notify: Restart Node Exporter
+    - name: Create textfile directory
+      ansible.builtin.file:
+        path: /var/lib/prometheus/node-exporter
+        state: directory
+        mode: "0755"
+    - name: Install kernel error collector
+      ansible.builtin.copy:
+        src: files/diploma-kernel-errors.sh
+        dest: /usr/local/bin/diploma-kernel-errors.sh
+        mode: "0755"
+    - name: Install collector service and timer
+      ansible.builtin.copy:
+        src: "files/{{ item }}"
+        dest: "/etc/systemd/system/{{ item }}"
+        mode: "0644"
+      loop: [diploma-kernel-errors.service, diploma-kernel-errors.timer]
+    - name: Enable collector timer
+      ansible.builtin.systemd:
+        name: diploma-kernel-errors.timer
+        daemon_reload: true
+        enabled: true
+        state: started
+    - name: Run first collection
+      ansible.builtin.systemd:
+        name: diploma-kernel-errors.service
+        state: started
+    - name: Enable Node Exporter
+      ansible.builtin.service:
+        name: prometheus-node-exporter
+        state: started
+        enabled: true
+    - name: Configure Nginx Log Exporter
+      ansible.builtin.template:
+        src: templates/nginx-exporter.hcl.j2
+        dest: /etc/prometheus-nginxlog-exporter.hcl
+        mode: "0644"
+      register: nginx_exporter_config
+    - name: Run Nginx Log Exporter
+      community.docker.docker_container:
+        name: nginx-log-exporter
+        image: "{{ nginx_exporter_image }}"
+        restart_policy: unless-stopped
+        user: "0"
+        published_ports:
+          - "{{ private_ip }}:4040:4040"
+        volumes:
+          - /var/log/nginx:/var/log/nginx:ro
+          - /etc/prometheus-nginxlog-exporter.hcl:/etc/prometheus-nginxlog-exporter.hcl:ro
+        command: ["-config-file", "/etc/prometheus-nginxlog-exporter.hcl"]
+        recreate: "{{ nginx_exporter_config.changed }}"
+        state: started
+  handlers:
+    - name: Reload nginx
+      ansible.builtin.service:
+        name: nginx
+        state: reloaded
+    - name: Restart Node Exporter
+      ansible.builtin.service:
+        name: prometheus-node-exporter
+        state: restarted
+
+- name: Install and configure Prometheus
+  hosts: prometheus
+  become: true
+  tasks:
+    - name: Install Prometheus
+      ansible.builtin.apt:
+        name: prometheus
+        state: present
+        lock_timeout: 300
+    - name: Configure scrape targets
+      ansible.builtin.template:
+        src: templates/prometheus.yml.j2
+        dest: /etc/prometheus/prometheus.yml
+        owner: root
+        group: prometheus
+        mode: "0640"
+        validate: "promtool check config %s"
+      notify: Restart Prometheus
+    - name: Limit metric storage to the demo period
+      ansible.builtin.copy:
+        content: 'ARGS="--config.file=/etc/prometheus/prometheus.yml --storage.tsdb.path=/var/lib/prometheus/metrics2/ --web.listen-address=0.0.0.0:9090 --storage.tsdb.retention.time=7d --storage.tsdb.retention.size=3GB"'
+        dest: /etc/default/prometheus
+        mode: "0644"
+      notify: Restart Prometheus
+    - name: Enable Prometheus
+      ansible.builtin.service:
+        name: prometheus
+        state: started
+        enabled: true
+  handlers:
+    - name: Restart Prometheus
+      ansible.builtin.service:
+        name: prometheus
+        state: restarted
+
+- name: Configure Elasticsearch
+  hosts: elasticsearch
+  become: true
+  vars_files: [secrets.yml]
+  tasks:
+    - name: Configure kernel map limit
+      ansible.builtin.copy:
+        content: "vm.max_map_count=262144\n"
+        dest: /etc/sysctl.d/99-elasticsearch.conf
+        mode: "0644"
+    - name: Apply kernel map limit
+      ansible.builtin.command: sysctl -p /etc/sysctl.d/99-elasticsearch.conf
+      changed_when: false
+    - name: Create TLS directory
+      ansible.builtin.file:
+        path: /opt/elasticsearch/certs
+        state: directory
+        mode: "0755"
+    - name: Create private CA and HTTP certificate
+      ansible.builtin.command:
+        argv:
+          - openssl
+          - req
+          - -x509
+          - -newkey
+          - rsa:3072
+          - -nodes
+          - -days
+          - "365"
+          - -subj
+          - /CN=diploma-elasticsearch
+          - -addext
+          - "subjectAltName=IP:{{ private_ip }},DNS:elasticsearch"
+          - -keyout
+          - /opt/elasticsearch/certs/diploma.key
+          - -out
+          - /opt/elasticsearch/certs/diploma.crt
+        creates: /opt/elasticsearch/certs/diploma.crt
+    - name: Protect private TLS key
+      ansible.builtin.file:
+        path: /opt/elasticsearch/certs/diploma.key
+        owner: "1000"
+        group: root
+        mode: "0640"
+    - name: Make public certificate readable
+      ansible.builtin.file:
+        path: /opt/elasticsearch/certs/diploma.crt
+        mode: "0644"
+    - name: Retrieve public certificate for other hosts
+      ansible.builtin.slurp:
+        src: /opt/elasticsearch/certs/diploma.crt
+      register: elastic_ca
+    - name: Save public certificate as host fact
+      ansible.builtin.set_fact:
+        elastic_ca_pem: "{{ elastic_ca.content | b64decode }}"
+    - name: Run Elasticsearch
+      community.docker.docker_container:
+        name: elasticsearch
+        image: "docker.elastic.co/elasticsearch/elasticsearch:{{ elastic_version }}"
+        restart_policy: unless-stopped
+        memory: "3g"
+        env:
+          discovery.type: "single-node"
+          cluster.name: "netology-diplom"
+          xpack.security.enabled: "true"
+          xpack.security.autoconfiguration.enabled: "false"
+          xpack.security.http.ssl.enabled: "true"
+          xpack.security.http.ssl.key: "certs/diploma.key"
+          xpack.security.http.ssl.certificate: "certs/diploma.crt"
+          xpack.security.transport.ssl.enabled: "false"
+          xpack.license.self_generated.type: "basic"
+          ELASTIC_PASSWORD: "{{ secrets.elastic_password }}"
+          ES_JAVA_OPTS: "-Xms1g -Xmx1g"
+        published_ports:
+          - "{{ private_ip }}:9200:9200"
+        volumes:
+          - elasticsearch-data:/usr/share/elasticsearch/data
+          - /opt/elasticsearch/certs:/usr/share/elasticsearch/config/certs:ro
+        log_driver: json-file
+        log_options:
+          max-size: "10m"
+          max-file: "3"
+        state: started
+      no_log: true
+    - name: Wait for Elasticsearch health
+      ansible.builtin.uri:
+        url: "https://{{ private_ip }}:9200/_cluster/health"
+        ca_path: /opt/elasticsearch/certs/diploma.crt
+        url_username: elastic
+        url_password: "{{ secrets.elastic_password }}"
+        force_basic_auth: true
+        status_code: 200
+      register: es_health
+      retries: 45
+      delay: 10
+      until: es_health.status | default(0) == 200
+      no_log: true
+    - name: Set the Kibana system account password
+      ansible.builtin.uri:
+        url: "https://{{ private_ip }}:9200/_security/user/kibana_system/_password"
+        method: POST
+        ca_path: /opt/elasticsearch/certs/diploma.crt
+        url_username: elastic
+        url_password: "{{ secrets.elastic_password }}"
+        force_basic_auth: true
+        body_format: json
+        body:
+          password: "{{ secrets.kibana_system_password }}"
+        status_code: 200
+      no_log: true
+    - name: Create log index template
+      ansible.builtin.uri:
+        url: "https://{{ private_ip }}:9200/_index_template/diploma-nginx"
+        ca_path: /opt/elasticsearch/certs/diploma.crt
+        method: PUT
+        url_username: elastic
+        url_password: "{{ secrets.elastic_password }}"
+        force_basic_auth: true
+        body_format: json
+        body:
+          index_patterns: ["nginx-logs-*"]
+          priority: 100
+          template:
+            settings:
+              number_of_shards: 1
+              number_of_replicas: 0
+            mappings:
+              properties:
+                "@timestamp": { type: date }
+                log_type: { type: keyword }
+                web_server: { type: keyword }
+        status_code: 200
+      no_log: true
+    - name: Create restricted Filebeat role
+      ansible.builtin.uri:
+        url: "https://{{ private_ip }}:9200/_security/role/filebeat_writer"
+        ca_path: /opt/elasticsearch/certs/diploma.crt
+        method: PUT
+        url_username: elastic
+        url_password: "{{ secrets.elastic_password }}"
+        force_basic_auth: true
+        body_format: json
+        body:
+          cluster: [monitor]
+          indices:
+            - names: ["nginx-logs-*"]
+              privileges: [auto_configure, create_index, write, view_index_metadata]
+        status_code: 200
+      no_log: true
+    - name: Create Filebeat service account
+      ansible.builtin.uri:
+        url: "https://{{ private_ip }}:9200/_security/user/filebeat_writer"
+        ca_path: /opt/elasticsearch/certs/diploma.crt
+        method: PUT
+        url_username: elastic
+        url_password: "{{ secrets.elastic_password }}"
+        force_basic_auth: true
+        body_format: json
+        body:
+          password: "{{ secrets.filebeat_password }}"
+          roles: [filebeat_writer]
+        status_code: 200
+      no_log: true
+    - name: Create Kibana viewer account for review
+      ansible.builtin.uri:
+        url: "https://{{ private_ip }}:9200/_security/user/reviewer"
+        ca_path: /opt/elasticsearch/certs/diploma.crt
+        method: PUT
+        url_username: elastic
+        url_password: "{{ secrets.elastic_password }}"
+        force_basic_auth: true
+        body_format: json
+        body:
+          password: "{{ secrets.kibana_reviewer_password }}"
+          roles: [viewer]
+        status_code: 200
+      no_log: true
+
+- name: Configure Filebeat on both web servers
+  hosts: web
+  become: true
+  vars_files: [secrets.yml]
+  tasks:
+    - name: Create Filebeat config directory
+      ansible.builtin.file:
+        path: /opt/filebeat
+        state: directory
+        mode: "0755"
+    - name: Copy Elasticsearch public certificate
+      ansible.builtin.copy:
+        content: "{{ hostvars[groups['elasticsearch'][0]].elastic_ca_pem }}"
+        dest: /opt/filebeat/diploma-ca.crt
+        mode: "0644"
+    - name: Configure access and error logs
+      ansible.builtin.template:
+        src: templates/filebeat.yml.j2
+        dest: /opt/filebeat/filebeat.yml
+        owner: root
+        group: root
+        mode: "0600"
+      register: filebeat_config
+      no_log: true
+    - name: Run Filebeat
+      community.docker.docker_container:
+        name: filebeat
+        image: "docker.elastic.co/beats/filebeat:{{ elastic_version }}"
+        hostname: "{{ inventory_hostname }}"
+        restart_policy: unless-stopped
+        user: "0"
+        volumes:
+          - /opt/filebeat/filebeat.yml:/usr/share/filebeat/filebeat.yml:ro
+          - /opt/filebeat/diploma-ca.crt:/usr/share/filebeat/diploma-ca.crt:ro
+          - /var/log/nginx:/var/log/nginx:ro
+          - filebeat-data:/usr/share/filebeat/data
+        command: ["-e"]
+        recreate: "{{ filebeat_config.changed }}"
+        log_driver: json-file
+        log_options:
+          max-size: "10m"
+          max-file: "3"
+        state: started
+      no_log: true
+
+    - name: Generate a real nginx access log entry
+      ansible.builtin.uri:
+        url: http://127.0.0.1/
+        status_code: 200
+    - name: Generate a real nginx missing-file error log entry
+      ansible.builtin.uri:
+        url: http://127.0.0.1/diploma-missing.html
+        status_code: 404
+
+- name: Configure Kibana
+  hosts: kibana
+  become: true
+  vars_files: [secrets.yml]
+  tasks:
+    - name: Create config directory
+      ansible.builtin.file:
+        path: /opt/kibana
+        state: directory
+        mode: "0755"
+    - name: Copy Elasticsearch public certificate
+      ansible.builtin.copy:
+        content: "{{ hostvars[groups['elasticsearch'][0]].elastic_ca_pem }}"
+        dest: /opt/kibana/diploma-ca.crt
+        mode: "0644"
+    - name: Write Kibana configuration
+      ansible.builtin.template:
+        src: templates/kibana.yml.j2
+        dest: /opt/kibana/kibana.yml
+        owner: "1000"
+        group: root
+        mode: "0640"
+      register: kibana_config
+      no_log: true
+    - name: Run Kibana
+      community.docker.docker_container:
+        name: kibana
+        image: "docker.elastic.co/kibana/kibana:{{ elastic_version }}"
+        restart_policy: unless-stopped
+        memory: "3g"
+        env:
+          NODE_OPTIONS: "--max-old-space-size=1536"
+        published_ports: ["5601:5601"]
+        volumes:
+          - /opt/kibana/kibana.yml:/usr/share/kibana/config/kibana.yml:ro
+          - /opt/kibana/diploma-ca.crt:/usr/share/kibana/config/diploma-ca.crt:ro
+          - kibana-data:/usr/share/kibana/data
+        recreate: "{{ kibana_config.changed }}"
+        log_driver: json-file
+        log_options:
+          max-size: "10m"
+          max-file: "3"
+        state: started
+      no_log: true
+    - name: Wait for Kibana
+      ansible.builtin.uri:
+        url: http://127.0.0.1:5601/api/status
+        url_username: elastic
+        url_password: "{{ secrets.elastic_password }}"
+        force_basic_auth: true
+        status_code: 200
+      register: kibana_health
+      retries: 45
+      delay: 10
+      until: kibana_health.status | default(0) == 200
+      no_log: true
+    - name: Create Kibana data view
+      ansible.builtin.uri:
+        url: http://127.0.0.1:5601/api/data_views/data_view
+        method: POST
+        headers:
+          kbn-xsrf: "true"
+        url_username: elastic
+        url_password: "{{ secrets.elastic_password }}"
+        force_basic_auth: true
+        body_format: json
+        body:
+          override: true
+          data_view:
+            id: diploma-nginx-logs
+            title: "nginx-logs-*"
+            name: Nginx logs
+            timeFieldName: "@timestamp"
+        status_code: [200, 201]
+      no_log: true
+
+- name: Configure Grafana
+  hosts: grafana
+  become: true
+  vars_files: [secrets.yml]
+  tasks:
+    - name: Create provisioning directories
+      ansible.builtin.file:
+        path: "/opt/grafana/{{ item }}"
+        state: directory
+        mode: "0755"
+      loop: [provisioning/datasources, provisioning/dashboards, dashboards]
+    - name: Provision Prometheus as datasource
+      ansible.builtin.template:
+        src: templates/grafana-datasource.yml.j2
+        dest: /opt/grafana/provisioning/datasources/prometheus.yml
+        mode: "0644"
+      register: grafana_source
+    - name: Provision dashboard provider
+      ansible.builtin.copy:
+        src: files/grafana-dashboards.yml
+        dest: /opt/grafana/provisioning/dashboards/diploma.yml
+        mode: "0644"
+    - name: Copy USE dashboard
+      ansible.builtin.copy:
+        src: files/diploma-use.json
+        dest: /opt/grafana/dashboards/diploma-use.json
+        mode: "0644"
+    - name: Run Grafana
+      community.docker.docker_container:
+        name: grafana
+        image: "{{ grafana_image }}"
+        restart_policy: unless-stopped
+        published_ports: ["3000:3000"]
+        env:
+          GF_SECURITY_ADMIN_USER: "admin"
+          GF_SECURITY_ADMIN_PASSWORD: "{{ secrets.grafana_admin_password }}"
+          GF_USERS_ALLOW_SIGN_UP: "false"
+          GF_AUTH_ANONYMOUS_ENABLED: "false"
+        volumes:
+          - grafana-data:/var/lib/grafana
+          - /opt/grafana/provisioning:/etc/grafana/provisioning:ro
+          - /opt/grafana/dashboards:/etc/grafana/dashboards:ro
+        recreate: "{{ grafana_source.changed }}"
+        state: started
+      no_log: true
+    - name: Wait for Grafana
+      ansible.builtin.uri:
+        url: http://127.0.0.1:3000/api/health
+        status_code: 200
+      register: grafana_health
+      retries: 30
+      delay: 5
+      until: grafana_health.status | default(0) == 200
+    - name: Create Grafana viewer account for review
+      ansible.builtin.uri:
+        url: http://127.0.0.1:3000/api/admin/users
+        method: POST
+        url_username: admin
+        url_password: "{{ secrets.grafana_admin_password }}"
+        force_basic_auth: true
+        body_format: json
+        body:
+          name: Reviewer
+          email: reviewer@example.invalid
+          login: reviewer
+          password: "{{ secrets.grafana_reviewer_password }}"
+        status_code: [200, 201, 412]
+      no_log: true

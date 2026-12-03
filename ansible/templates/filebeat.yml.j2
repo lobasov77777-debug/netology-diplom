@@ -1,0 +1,28 @@
+name: "{{ inventory_hostname }}"
+filebeat.inputs:
+  - type: filestream
+    id: nginx-access
+    enabled: true
+    paths: ["/var/log/nginx/access.log"]
+    fields_under_root: true
+    fields:
+      log_type: nginx_access
+      web_server: "{{ inventory_hostname }}"
+  - type: filestream
+    id: nginx-error
+    enabled: true
+    paths: ["/var/log/nginx/error.log"]
+    fields_under_root: true
+    fields:
+      log_type: nginx_error
+      web_server: "{{ inventory_hostname }}"
+
+setup.ilm.enabled: false
+setup.template.enabled: false
+output.elasticsearch:
+  hosts: ["https://{{ elasticsearch_ip }}:9200"]
+  username: "filebeat_writer"
+  password: "{{ secrets.filebeat_password }}"
+  ssl.certificate_authorities: ["/usr/share/filebeat/diploma-ca.crt"]
+  index: "nginx-logs-%{+yyyy.MM.dd}"
+logging.to_files: false

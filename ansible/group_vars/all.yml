@@ -1,0 +1,5 @@
+elastic_version: "8.19.26"
+grafana_image: "grafana/grafana:12.3.1"
+nginx_exporter_image: "quay.io/martinhelmich/prometheus-nginxlog-exporter:v1"
+elasticsearch_ip: "{{ hostvars[groups['elasticsearch'][0]].private_ip }}"
+prometheus_ip: "{{ hostvars[groups['prometheus'][0]].private_ip }}"

@@ -1,0 +1,102 @@
+---
+- name: Check identical site and exporters
+  hosts: web
+  gather_facts: false
+  become: true
+  tasks:
+    - name: Hash site files
+      ansible.builtin.command: sha256sum /var/www/diploma/index.html /var/www/diploma/style.css
+      register: site_hash
+      changed_when: false
+    - ansible.builtin.debug:
+        var: site_hash.stdout_lines
+    - name: Test nginx
+      ansible.builtin.command: nginx -t
+      register: nginx
+      changed_when: false
+    - ansible.builtin.debug:
+        var: nginx.stderr_lines
+    - name: Verify Node Exporter
+      ansible.builtin.uri:
+        url: http://127.0.0.1:9100/metrics
+        status_code: 200
+        return_content: true
+      register: node
+    - ansible.builtin.assert:
+        that:
+          - "'node_cpu_seconds_total' in node.content"
+          - "'node_diploma_cpu_kernel_errors' in node.content"
+    - name: Verify Nginx Log Exporter
+      ansible.builtin.uri:
+        url: "http://{{ private_ip }}:4040/metrics"
+        status_code: 200
+        return_content: true
+      register: nginx_metrics
+    - ansible.builtin.assert:
+        that:
+          - "'nginx_http_response_count_total' in nginx_metrics.content"
+          - "'nginx_http_response_size_bytes' in nginx_metrics.content"
+    - name: Check Filebeat container
+      ansible.builtin.command: docker ps --filter name=filebeat
+      register: fb
+      changed_when: false
+    - ansible.builtin.debug:
+        var: fb.stdout_lines
+
+- name: Verify Prometheus targets
+  hosts: prometheus
+  gather_facts: false
+  tasks:
+    - ansible.builtin.uri:
+        url: http://127.0.0.1:9090/api/v1/targets
+        return_content: true
+      register: targets
+    - ansible.builtin.debug:
+        msg: "{{ targets.json.data.activeTargets | map(attribute='health') | list }}"
+    - ansible.builtin.assert:
+        that:
+          - targets.json.data.activeTargets | length == 5
+          - targets.json.data.activeTargets | rejectattr('health', 'equalto', 'up') | list | length == 0
+
+- name: Verify Elasticsearch log delivery
+  hosts: elasticsearch
+  gather_facts: false
+  vars_files: [../ansible/secrets.yml]
+  tasks:
+    - name: Wait for at least one entry from both web servers for each type
+      ansible.builtin.uri:
+        url: "https://{{ private_ip }}:9200/nginx-logs-*/_count"
+        method: POST
+        ca_path: /opt/elasticsearch/certs/diploma.crt
+        url_username: elastic
+        url_password: "{{ secrets.elastic_password }}"
+        force_basic_auth: true
+        body_format: json
+        body:
+          query:
+            bool:
+              filter:
+                - term:
+                    web_server: "{{ item.0 }}"
+                - term:
+                    log_type: "{{ item.1 }}"
+        status_code: 200
+      loop: "{{ groups['web'] | product(['nginx_access','nginx_error']) | list }}"
+      register: log_result
+      retries: 20
+      delay: 10
+      until: log_result.json.count | default(0) | int > 0
+      no_log: true
+    - ansible.builtin.debug:
+        msg: "Confirmed access and error logs from both web servers."
+
+- name: Check Grafana
+  hosts: grafana
+  gather_facts: false
+  tasks:
+    - ansible.builtin.uri:
+        url: http://127.0.0.1:3000/api/health
+        return_content: true
+      register: result
+    - ansible.builtin.debug:
+        var: result.json

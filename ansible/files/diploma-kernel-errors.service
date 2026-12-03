@@ -1,0 +1,6 @@
+[Unit]
+Description=Export CPU and disk errors from current boot kernel journal
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/diploma-kernel-errors.sh
